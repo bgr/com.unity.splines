@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Profiling;
 using UnityEngine.Rendering;
@@ -241,25 +242,29 @@ namespace UnityEditor.Splines
             if (drawHandlesAsActive)
             {
                 var cam = SceneView.currentDrawingSceneView.camera;
-                float threshold = knotDrawDistance * knotDrawDistance;
-                const float m = 0.05f; // magic tweak - allow points that are just a bit outside the screen
+                // bunch of fork changes below
+                var cameraPosition = cam.transform.position;
+                var localToWorld = splineInfo.LocalToWorld;
+                float maxDistanceSq = knotDrawDistance * knotDrawDistance;
+                const float margin = 0.05f; // magic tweak - allow points that are just a bit outside the screen
 
                 for (int knotIndex = 0; knotIndex < spline.Count; ++knotIndex)
                 {
-                    var knot = spline[knotIndex];
-                    float dist = ((Vector3)knot.Position - cam.transform.position).sqrMagnitude;
+                    Vector3 position = math.transform(localToWorld, spline[knotIndex].Position);
 
                     // skip drawing knots that are too far from camera (optimization for containers with a lot of curves)
-                    if (dist > threshold) continue;
+                    bool visible = (position - cameraPosition).sqrMagnitude <= maxDistanceSq;
 
                     // skip drawing knots that are out of camera frustum
-                    Vector3 viewportPoint = cam.WorldToViewportPoint(knot.Position);
-                    bool isInFrustum = viewportPoint.x >= 0 - m && viewportPoint.x <= 1 + m &&
-                                       viewportPoint.y >= 0 - m && viewportPoint.y <= 1 + m &&
-                                       viewportPoint.z > 0;
-                    if (!isInFrustum) continue;
+                    if (visible)
+                    {
+                        var viewport = cam.WorldToViewportPoint(position);
+                        visible = viewport.z > 0 &&
+                            viewport.x >= -margin && viewport.x <= 1 + margin &&
+                            viewport.y >= -margin && viewport.y <= 1 + margin;
+                    }
 
-                    DrawKnotWithTangentsHandles_Internal(new SelectableKnot(splineInfo, knotIndex));
+                    DrawKnotWithTangentsHandles_Internal(new SelectableKnot(splineInfo, knotIndex), visible);
                 }
             }
             else
@@ -282,13 +287,24 @@ namespace UnityEditor.Splines
             KnotHandles.DrawVisibleKnots();
         }
 
-        static void DrawKnotWithTangentsHandles_Internal(SelectableKnot knot)
+        static void DrawKnotWithTangentsHandles_Internal(SelectableKnot knot, bool visible = true) // fork changes - whole method rewritten
         {
-            var splineInfo = knot.SplineInfo;
-            if (SplineUtility.AreTangentsModifiable(splineInfo.Spline.GetTangentMode(knot.KnotIndex)))
-                DoTangentsHandles(knot);
+            // Reserve IDs in the same order on every event so culling cannot redirect a drag
+            bool hasTangents = SplineUtility.AreTangentsModifiable(knot.Mode);
+            int idIn = hasTangents ? GUIUtility.GetControlID(FocusType.Passive) : 0;
+            int idOut = hasTangents ? GUIUtility.GetControlID(FocusType.Passive) : 0;
+            int knotId = GUIUtility.GetControlID(FocusType.Passive);
+            if (!visible)
+            {
+                // The dragged handle must still process MouseDrag and MouseUp outside the view.
+                int hot = GUIUtility.hotControl;
+                if (hot == 0 || (hot != knotId && hot != idIn && hot != idOut))
+                    return;
+            }
 
-            DrawKnotHandles_Internal(knot);
+            if (hasTangents)
+                DrawTangentsHandles(knot, idIn, idOut);
+            DrawKnotHandles_Internal(knot, knotId);
         }
 
         /// <summary>
@@ -299,13 +315,13 @@ namespace UnityEditor.Splines
         public static void DoKnotHandles(SelectableKnot knot)
         {
             KnotHandles.ClearVisibleKnots();
-            DrawKnotHandles_Internal(knot);
+            DrawKnotHandles_Internal(knot, GUIUtility.GetControlID(FocusType.Passive)); // fork change
             KnotHandles.DrawVisibleKnots();
         }
 
-        static void DrawKnotHandles_Internal(SelectableKnot knot)
+        static void DrawKnotHandles_Internal(SelectableKnot knot, int reservedId)  // fork change
         {
-            var id = GetKnotID(knot);
+            var id = GetKnotID(knot, reservedId);  // fork change
             SelectionHandle(id, knot);
             KnotHandles.Draw(id, knot);
         }
@@ -320,6 +336,11 @@ namespace UnityEditor.Splines
             if(!knot.IsValid())
                 return;
 
+            DrawTangentsHandles(knot, GUIUtility.GetControlID(FocusType.Passive), GUIUtility.GetControlID(FocusType.Passive)); // fork change
+        }
+
+        static void DrawTangentsHandles(SelectableKnot knot, int controlIdIn, int controlIdOut) // fork change
+        {
             var splineInfo = knot.SplineInfo;
             var spline = splineInfo.Spline;
             var knotIndex = knot.KnotIndex;
@@ -327,8 +348,6 @@ namespace UnityEditor.Splines
             var tangentIn = new SelectableTangent(splineInfo, knotIndex, BezierTangent.In);
             var tangentOut = new SelectableTangent(splineInfo, knotIndex, BezierTangent.Out);
 
-            var controlIdIn = GUIUtility.GetControlID(FocusType.Passive);
-            var controlIdOut = GUIUtility.GetControlID(FocusType.Passive);
             // Tangent In
             if (GUIUtility.hotControl == controlIdIn || SplineHandleUtility.ShouldShowTangent(tangentIn) && (spline.Closed || knotIndex != 0))
             {
@@ -343,15 +362,14 @@ namespace UnityEditor.Splines
             }
         }
 
-        static int GetKnotID(SelectableKnot knot)
+        static int GetKnotID(SelectableKnot knot, int id) // fork change
         {
             EditorSplineUtility.GetKnotLinks(knot, k_KnotBuffer);
             //If a linked knot as already been assigned, return the same id
             if (s_KnotsIDs.ContainsKey(k_KnotBuffer[0]))
                 return s_KnotsIDs[k_KnotBuffer[0]];
 
-            //else compute a new id and record it
-            var id = GUIUtility.GetControlID(FocusType.Passive);
+            //else record the reserved id [FORK CHANGE]
             s_KnotsIDs.Add(k_KnotBuffer[0], id);
             return id;
         }
